@@ -24,6 +24,7 @@ const REF_TICKETS: &[u8] = include_bytes!("../testdata/fp8/tickets.bin");
 const REF_M: usize = 160;
 const REF_N: usize = 256;
 const REF_K: usize = 1024;
+const REF_ACC0: [u32; 4] = [0x4889_b9e7, 0xc82b_a848, 0x480c_f757, 0x46f5_5328];
 const TILE_H: usize = 16;
 const TILE_W: usize = 32;
 const SPEC: &str = "pearl fp8-scheme @ 1dd75a52 (PR #311, 2026-11-18)";
@@ -116,6 +117,18 @@ impl F780 {
         s.sync()?;
         Ok(t0.elapsed().as_secs_f64() * 1e3)
     }
+    fn probe(&self, f: &kernels::Kernels, s: &Stream) -> Result<[u32; 4]> {
+        s.memset(self.result.ptr, 0, 4 + 64)?;
+        let rc = unsafe {
+            (f.f780)(self.pa.p(), self.pb.p(), self.m as i32, self.n as i32, self.k as i32, self.key.p(), self.bound.p(), self.result.p(),
+                (self.result.ptr + 4) as *mut std::ffi::c_void, -1, std::ptr::null_mut(), 1, s.raw(), std::ptr::null_mut())
+        };
+        cuda::check_kernel(rc, "kernel f780 probe")?;
+        s.sync()?;
+        let mut buf = [0u8; 20];
+        self.result.download(&mut buf)?;
+        Ok(std::array::from_fn(|i| u32::from_le_bytes(buf[4 + i * 4..8 + i * 4].try_into().unwrap())))
+    }
     fn macs(&self) -> f64 {
         self.m as f64 * self.n as f64 * self.k as f64
     }
@@ -152,12 +165,13 @@ fn verify(f: &kernels::Kernels, s: &Stream) -> Result<usize> {
     let got_hits = u32::from_le_bytes(cnt) as usize;
     let expected = (0..tiles).filter(|&t| u32::from_le_bytes(REF_TICKETS[t * 32 + 28..t * 32 + 32].try_into().unwrap()) <= 0x07ff_ffff).count();
     if bad > 0 {
+        let acc0 = job.probe(f, s)?;
         let detail = if got.iter().all(|&b| b == 0) {
             format!("output buffer is all zeros; hits={got_hits}, expected={expected}")
         } else {
             let t = first_bad.unwrap();
             format!(
-                "hits={got_hits}, expected={expected}; tile {t}: got {}, ref {}",
+                "hits={got_hits}, expected={expected}; acc0={acc0:08x?} (ref {REF_ACC0:08x?}); tile {t}: got {}, ref {}",
                 hex(&got[t * 32..t * 32 + 32]),
                 hex(&REF_TICKETS[t * 32..t * 32 + 32])
             )
@@ -165,6 +179,10 @@ fn verify(f: &kernels::Kernels, s: &Stream) -> Result<usize> {
         bail!("f780 differs from the reference on {bad} of {tiles} lottery tiles: FP8 results on this GPU would be invalid ({detail})");
     }
     ensure!(got_hits == expected, "f780 reports {got_hits} hits, the reference {expected}");
+    if std::env::var_os("BPM_FP8_PROBE").is_some() {
+        let acc0 = job.probe(f, s)?;
+        eprintln!("f780 probe acc0={acc0:08x?} ({:?})", acc0.map(f32::from_bits));
+    }
     Ok(tiles)
 }
 

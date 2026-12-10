@@ -202,6 +202,12 @@ __global__ __launch_bounds__(NT, 1) void kernel(const __grid_constant__ Params p
     }
 #endif
     // ---- epilogue: 10 lottery tiles of 16x32 per warp ----
+    if (p.cap < 0) {
+      if (bm == 0 && bn == 0 && warp == 0 && lane < 4) {
+        for (int c = 0; c < 4; ++c) p.hits[lane * 4 + c] = __float_as_uint(acc[0][0][c]);
+      }
+      continue;
+    }
     __syncthreads();  // stage buffers free -> reuse as word scratch
     uint32_t *ws = (uint32_t *)(sm + OFF_STG) + warp * (MI * 2 * 16);
     const int q = lane & 3, qb = lane & ~3, g = lane >> 2;
