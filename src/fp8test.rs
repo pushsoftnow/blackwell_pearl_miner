@@ -121,6 +121,15 @@ impl F780 {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
 /// Bit-exact check of f780 on this GPU against the embedded reference tickets.
 fn verify(f: &kernels::Kernels, s: &Stream) -> Result<usize> {
     let job = F780::new(REF_A, REF_B, REF_KEY, REF_M, REF_N, REF_K, true)?;
@@ -128,12 +137,34 @@ fn verify(f: &kernels::Kernels, s: &Stream) -> Result<usize> {
     let tiles = (REF_M / TILE_H) * (REF_N / TILE_W);
     let mut got = vec![0u8; tiles * 32];
     job.digests.as_ref().unwrap().download(&mut got)?;
-    let bad = (0..tiles).filter(|&t| got[t * 32..t * 32 + 32] != REF_TICKETS[t * 32..t * 32 + 32]).count();
+    let mut bad = 0usize;
+    let mut first_bad = None;
+    for t in 0..tiles {
+        let a = &got[t * 32..t * 32 + 32];
+        let b = &REF_TICKETS[t * 32..t * 32 + 32];
+        if a != b {
+            bad += 1;
+            first_bad.get_or_insert(t);
+        }
+    }
     let mut cnt = [0u8; 4];
     job.result.download(&mut cnt)?;
+    let got_hits = u32::from_le_bytes(cnt) as usize;
     let expected = (0..tiles).filter(|&t| u32::from_le_bytes(REF_TICKETS[t * 32 + 28..t * 32 + 32].try_into().unwrap()) <= 0x07ff_ffff).count();
-    ensure!(bad == 0, "f780 differs from the reference on {bad} of {tiles} lottery tiles: FP8 results on this GPU would be invalid");
-    ensure!(u32::from_le_bytes(cnt) as usize == expected, "f780 reports {} hits, the reference {expected}", u32::from_le_bytes(cnt));
+    if bad > 0 {
+        let detail = if got.iter().all(|&b| b == 0) {
+            format!("output buffer is all zeros; hits={got_hits}, expected={expected}")
+        } else {
+            let t = first_bad.unwrap();
+            format!(
+                "hits={got_hits}, expected={expected}; tile {t}: got {}, ref {}",
+                hex(&got[t * 32..t * 32 + 32]),
+                hex(&REF_TICKETS[t * 32..t * 32 + 32])
+            )
+        };
+        bail!("f780 differs from the reference on {bad} of {tiles} lottery tiles: FP8 results on this GPU would be invalid ({detail})");
+    }
+    ensure!(got_hits == expected, "f780 reports {got_hits} hits, the reference {expected}");
     Ok(tiles)
 }
 
@@ -245,7 +276,14 @@ pub fn run(device: i32, seconds: f64) -> Result<()> {
     println!("{RULE}");
     println!(" bpm --test-fp8   Pearl FP8 hard fork (PIP-3): hashrate impact on this GPU   [PRELIMINARY]");
     println!("{RULE}");
-    println!(" GPU          {} ({} SMs), power limit {}", info.name, info.sms, limit.map_or("unknown".into(), |w| format!("{w:.0} W")));
+    println!(
+        " GPU          {} ({} SMs), power limit {}, driver {}, CUDA {}",
+        info.name,
+        info.sms,
+        limit.map_or("unknown".into(), |w| format!("{w:.0} W")),
+        crate::tune::driver_version(),
+        cuda::driver_version_string()
+    );
     println!("{THIN}");
     let support = kernels::get()?;
     let stream = Stream::new()?;

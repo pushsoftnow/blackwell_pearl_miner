@@ -247,8 +247,24 @@ fn tune_only(device: i32, k: usize, opts: &tune::Options) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() {
     let cli = Cli::parse();
+    if let Err(e) = run_cli(cli) {
+        eprintln!("Error: {e:#}");
+        eprintln!(
+            "diag: bpm v{} ({}/{}), driver {}, cuda {}, build {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            tune::driver_version(),
+            cuda::driver_version_string(),
+            kernels::library_hash()
+        );
+        std::process::exit(1);
+    }
+}
+
+fn run_cli(cli: Cli) -> Result<()> {
     if cli.test_fp8 {
         return fp8test::run(cli.device, cli.test_fp8_seconds);
     }

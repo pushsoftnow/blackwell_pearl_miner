@@ -366,6 +366,11 @@ pub fn driver_version() -> Result<i32> {
     Ok(v)
 }
 
+/// CUDA driver API version formatted as "major.minor" (or "unknown").
+pub fn driver_version_string() -> String {
+    driver_version().map(|v| format!("{}.{}", v / 1000, v % 1000 / 10)).unwrap_or_else(|_| "unknown".into())
+}
+
 pub fn memory_info() -> Result<(usize, usize)> {
     let (mut f, mut t) = (0, 0);
     check(unsafe { cuMemGetInfo_v2(&mut f, &mut t) }, "cuMemGetInfo")?;
