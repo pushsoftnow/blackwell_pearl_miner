@@ -2,7 +2,7 @@
 //! Arithmetic and wire types come from the upstream zk-pow verifier crate.
 use anyhow::{bail, ensure, Context, Result};
 use primitive_types::U256;
-use zk_pow::api::{
+use zk_pow::v2::api::{
     proof::{IncompleteBlockHeader, MMAType, MiningConfiguration, PeriodicPattern},
     proof_utils::nbits_to_difficulty,
     sanity_checks::penalized_target_bound,
@@ -86,7 +86,7 @@ impl Profile {
 }
 
 pub fn unhex(s: &str) -> Result<Vec<u8>> {
-    ensure!(s.len() % 2 == 0, "odd hexadecimal length");
+    ensure!(s.is_ascii() && s.len() % 2 == 0, "invalid hexadecimal input");
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).context("invalid hexadecimal")).collect()
 }
 
@@ -124,6 +124,7 @@ pub struct PoolJob {
     pub header: Vec<u8>,
     pub raw_target: U256,
     pub cert_version: u32,
+    pub parent: Option<zk_pow::v4::api::primitives::BlockHeader>,
 }
 
 impl PoolJob {
@@ -134,17 +135,17 @@ impl PoolJob {
         ensure!(target.len() == 64, "pool target must contain exactly 32 bytes");
         let raw_target = U256::from_big_endian(&unhex(target)?);
         ensure!(!raw_target.is_zero(), "invalid pool target");
-        let cert_version = p["cert_version"].as_u64().context("cert_version missing")? as u32;
+        let cert_version = u32::try_from(p["cert_version"].as_u64().context("cert_version missing")?)?;
         if cert_version != 2 && cert_version != 3 {
             bail!("unsupported pool cert_version {cert_version}");
         }
         let job_id = p["job_id"].as_str().context("missing pool job id")?.to_owned();
         ensure!(!job_id.is_empty(), "missing pool job id");
-        Ok(PoolJob { job_id, header, raw_target, cert_version })
+        Ok(PoolJob { job_id, header, raw_target, cert_version, parent: None })
     }
     /// Same previous block, target and certificate: a same-height refresh.
     pub fn same_work(&self, other: &PoolJob) -> bool {
-        self.header[4..36] == other.header[4..36] && self.raw_target == other.raw_target && self.cert_version == other.cert_version
+        self.cert_version != 4 && self.header[4..36] == other.header[4..36] && self.raw_target == other.raw_target && self.cert_version == other.cert_version
     }
 }
 
@@ -163,6 +164,7 @@ pub struct MiningJob {
 
 impl MiningJob {
     pub fn new(pool: PoolJob, profile: Profile) -> Result<Self> {
+        ensure!(matches!(pool.cert_version, 2 | 3), "INT7 requires certificate v2 or v3");
         let header = IncompleteBlockHeader::from_bytes(&pool.header)?;
         let bits = compact_floor(pool.raw_target)?;
         let config = profile.config()?;

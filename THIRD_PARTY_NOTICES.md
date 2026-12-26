@@ -5,7 +5,7 @@ following components, which keep their own licenses.
 
 ## Pearl (git submodule `third_party/pearl`)
 
-https://github.com/pearl-research-labs/pearl, pinned commit 82e6eee7076aafe10123e08db78f100d270c0582.
+https://github.com/pearl-research-labs/pearl, pinned commit b8bd72c3a74e586f3bc14af4e81ef287b2ca55d0.
 Used: the `zk-pow` verifier and `pearl-blake3` crates (Rust dependencies) and CUDA headers from
 `miner/pearl-gemm/csrc` (BLAKE3, noise generation, commitment hash, proof-of-work utilities) that the
 kernels include. Its `plonky2` dependency is licensed MIT OR Apache-2.0.

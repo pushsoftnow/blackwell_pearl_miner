@@ -5,9 +5,9 @@ use crate::protocol::{MiningJob, Profile, M, N};
 use anyhow::{ensure, Context, Result};
 use pearl_blake3::{Blake3Hasher, MerkleProof, MerkleTree};
 use std::collections::{BTreeSet, HashMap};
-use zk_pow::{
+use zk_pow::v2::{
     api::{proof::SeedDerivation, verify::verify_plain_proof},
-    ffi::plain_proof::{check_cert_version_eligible, MatrixMerkleProof, PlainProof},
+    ffi::plain_proof::{MatrixMerkleProof, PlainProof},
 };
 
 pub const CHUNK: usize = 1024;
@@ -69,13 +69,13 @@ impl ProofCache {
     }
 
     fn matrix_proof(&self, rows: Vec<usize>, root: [u8; 32], path: &HashMap<usize, [u8; 32]>, signal: Option<&[u8; 64]>) -> Result<MatrixMerkleProof> {
-        let leaves = MerkleTree::compute_leaf_indices_from_rows(&rows, (M, self.profile.k));
+        let leaves = MerkleTree::compute_leaf_indices_from_rows(&rows, (M, self.profile.k), CHUNK)?;
         ensure!(!leaves.is_empty() && *leaves.last().unwrap() < self.nleaves, "invalid proof rows");
         let leaf_data = leaves
             .iter()
             .map(|&i| match signal {
-                Some(s) if i == self.nonce_leaf => Self::nonce_chunk(s),
-                _ => [64u8; CHUNK],
+                Some(s) if i == self.nonce_leaf => Self::nonce_chunk(s).to_vec(),
+                _ => vec![64u8; CHUNK],
             })
             .collect();
         let mut siblings = Vec::new();
@@ -118,7 +118,7 @@ impl ProofCache {
 
 /// Official verification at the share's compact target, then the bincode wire bytes.
 pub fn verify(job: &MiningJob, proof: &PlainProof) -> Result<Vec<u8>> {
-    check_cert_version_eligible(job.pool.cert_version, proof)?;
+    proof.check_cert_version_eligible(job.pool.cert_version)?;
     verify_plain_proof(
         &job.header,
         proof,

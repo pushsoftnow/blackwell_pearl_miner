@@ -40,6 +40,16 @@ pub struct VerifiedShare {
     serialization_ms: f64,
 }
 
+impl VerifiedShare {
+    pub fn fp8(generation: Generation, group: u32, bits: u32, proof: Vec<u8>, verification_ms: f64) -> Self {
+        let start = Instant::now();
+        let b64 = STANDARD.encode(&proof);
+        let sha256 = hex(&Sha256::digest(b64.as_bytes()));
+        Self { generation, group, bits, proof, b64_len: b64.len(), sha256,
+            proof_ms: 0.0, verification_ms, serialization_ms: ms(start) }
+    }
+}
+
 /// Blocking send that keeps checking for worker failure (`put_checked`).
 pub fn put<T>(tx: &Sender<T>, mut item: T, state: &State) -> Result<()> {
     loop {
@@ -129,7 +139,12 @@ pub struct NetworkStats {
 }
 
 fn ack(state: &State, log: &Log, share: &VerifiedShare, response: &Value, roundtrip_ms: f64, wire: &SubmitStats) {
-    let good = response["result"] == json!(true) && response["error"].is_null();
+    let acknowledged = if share.generation.job.cert_version == 4 {
+        response["result"] == "submitted"
+    } else {
+        response["result"] == true
+    };
+    let good = acknowledged && response["error"].is_null();
     let (accepted, rejected) = {
         let mut c = state.counters.lock().unwrap();
         if good { c.accepted += 1 } else { c.rejected += 1 }

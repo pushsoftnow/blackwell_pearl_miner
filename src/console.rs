@@ -41,6 +41,10 @@ pub fn format_event(row: &Value) -> String {
     let p = stamp(row);
     let event = row["event"].as_str().unwrap_or("info");
     match event {
+        "startup" if row["variant"] == "f780" => format!(
+            "\nbpm {} | Pearl FP8 V4 (experimental)\nGateway: {}\nLog: {}\nStop with Ctrl+C.\n",
+            env!("CARGO_PKG_VERSION"), s(row, "endpoint"), clean(row["log_path"].as_str().unwrap_or(""), 1024)
+        ),
         "startup" => format!(
             "\nbpm {} | PearlHash\nKernel {} | K={} | run time {}\nPool:   {}\nWallet: {}\nWorker: {}\nLog:    {}\nStop with Ctrl+C.\n",
             env!("CARGO_PKG_VERSION"), s(row, "variant"), s(row, "k"),
@@ -57,6 +61,9 @@ pub fn format_event(row: &Value) -> String {
         "job" => format!("{p}New job: {}", clean(row["job_id"].as_str().unwrap_or(""), 36)),
         "mining" => format!("{p}Mining | kernel {} | K={} | sampling {} | VRAM {} MiB", s(row, "variant"), s(row, "k"), s(row, "sampling"), number(&row["gpu_memory_mib"], 0)),
         "share" => {
+            if row["pool_response"]["result"] == "submitted" && row["accepted"] == true {
+                return format!("{p}Proof queued by gateway | {} queued / {} rejected", s(row, "accepted_total"), s(row, "rejected_total"));
+            }
             let label = if row["accepted"] == true { "SHARE ACCEPTED" } else { "SHARE REJECTED" };
             let mut out = format!(
                 "{p}{label} | {} accepted / {} rejected | {} ms",
@@ -74,8 +81,9 @@ pub fn format_event(row: &Value) -> String {
             if row["interrupted"] == true {
                 title += " (stopped)";
             }
+            let ack = if row["gateway"] == true { "queued by gateway" } else { "accepted" };
             let mut out = format!(
-                "{p}{title} | run time {} | compute {} TMAC/s\n           submitted {} TH/s | window {} (max 30 min) | {} shares in window\n           shares: {} accepted / {} rejected / {} stale",
+                "{p}{title} | run time {} | compute {} TMAC/s\n           submitted {} TH/s | window {} (max 30 min) | {} shares in window\n           shares: {} {ack} / {} rejected / {} stale",
                 duration(&row["seconds"]), number(&row["TMAC_wall_s"], 1), number(&row["submitted_TH_s_30m"], 1),
                 duration(&row["submitted_window_s"]), row["submitted_shares_30m"].as_u64().unwrap_or(0),
                 row["accepted"].as_u64().unwrap_or(0), row["rejected"].as_u64().unwrap_or(0), row["stale"].as_u64().unwrap_or(0)

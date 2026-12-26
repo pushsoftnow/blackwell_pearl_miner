@@ -100,13 +100,14 @@ pub fn run(a: MineArgs) -> Result<i32> {
 
 fn mine(a: &MineArgs, state: &Arc<State>, log: &Log) -> Result<i32> {
     let mut profile = a.profile;
-    log.event("startup", json!({"endpoint":a.pools.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", "),"wallet":a.wallet,"worker":a.worker,"variant":profile.variant(),
-        "k":profile.k,"seconds":a.seconds,"log_path":a.log_path.display().to_string()}));
+    let gateway = a.pools[0].gateway;
+    log.event("startup", json!({"endpoint":a.pools.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", "),"wallet":a.wallet,"worker":a.worker,"variant":if gateway { json!("f780") } else { json!(profile.variant()) },
+        "k":if gateway { 1024 } else { profile.k },"seconds":a.seconds,"log_path":a.log_path.display().to_string()}));
     let device = Device::open(a.device)?;
     let info = device.info()?;
     let guard = Guard::start(&info.pci_bus_id, a.power_limit, a.max_temp).context("NVML telemetry")?;
     anyhow::ensure!(info.capability == (12, 0), "the kernels are built for compute capability 12.0 (found {} with {}.{})", info.name, info.capability.0, info.capability.1);
-    {
+    if !gateway {
         let mut nvml = Nvml::open(&info.pci_bus_id).context("NVML")?;
         let limit = nvml.power_limit_w().ok();
         // With priority programs or --background the GPU is shared: measure only while nobody else computes.
@@ -139,6 +140,7 @@ fn mine(a: &MineArgs, state: &Arc<State>, log: &Log) -> Result<i32> {
         std::thread::Builder::new().name("pearl-network".into()).spawn(move || network_worker(state, submit_rx, cfg, log))?
     };
     let prover = {
+        let submit_tx = submit_tx.clone();
         let (state, log) = (state.clone(), log.clone());
         std::thread::Builder::new().name("pearl-proofs".into()).spawn(move || proof_worker(state, proof_rx, submit_tx, log))?
     };
@@ -168,16 +170,20 @@ fn mine(a: &MineArgs, state: &Arc<State>, log: &Log) -> Result<i32> {
     if !interrupted() {
         check()?;
         let compression = state.compression.lock().unwrap().clone().unwrap_or_default();
-        if a.default_profile && compression != "gzip" {
+        if !gateway && a.default_profile && compression != "gzip" {
             // Uncompressed long-K proofs exceed the 256 KiB frame: use the reference profile.
             profile = Profile::new(Kernel::K448, 4096)?;
             log.event("profile_fallback", json!({"reason":"pool did not negotiate gzip proofs","proof_compression":compression,"variant":448,"k":4096}));
         }
-        let mut engine = Engine::new(profile, a.depth, a.hit_capacity)?;
         st.start = Instant::now();
         state.share_rate.lock().unwrap().reset(st.start);
         st.cpu_start = cpu_seconds();
-        mining_loop(a, state, log, &mut engine, priority.as_ref(), &check, &proof_tx, &mut st)?;
+        if gateway {
+            fp8_loop(a, state, log, priority.as_ref(), &check, &submit_tx, &mut st)?;
+        } else {
+            let mut engine = Engine::new(profile, a.depth, a.hit_capacity)?;
+            mining_loop(a, state, log, &mut engine, priority.as_ref(), &check, &proof_tx, &mut st)?;
+        }
     }
     // Every completed current-job result is handed off before the sentinel.
     put(&proof_tx, None, state)?;
@@ -200,10 +206,11 @@ fn stats_row(state: &State, st: &Stats, with_priority: bool) -> Value {
     let active = (elapsed - st.paused).max(1e-9);
     let c = state.counters();
     let rate = state.share_rate.lock().unwrap().snapshot();
+    let gateway = state.job().is_some_and(|g| g.job.cert_version == 4);
     let mut row = merge(&[
-        json!({"accepted":c.accepted,"rejected":c.rejected,"stale":c.stale}),
+        json!({"gateway":gateway,"accepted":c.accepted,"rejected":c.rejected,"stale":c.stale}),
         rate,
-        json!({"seconds":elapsed,"rounds":st.rounds,"TMAC_wall_s":st.macs/(active*1e12),"async_loop":true,
+        json!({"seconds":elapsed,"rounds":st.rounds,"TMAC_wall_s":st.macs/(active*1e12),"async_loop":!gateway,
                "cpu_percent_one_core":(cpu_seconds()-st.cpu_start)/elapsed*100.0,"proof_queue_max":st.max_proof_queue}),
     ]);
     if with_priority {
@@ -254,6 +261,57 @@ impl RoundClock {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fp8_loop(
+    a: &MineArgs,
+    state: &Arc<State>,
+    log: &Log,
+    priority: Option<&PriorityWatch>,
+    check: &dyn Fn() -> Result<()>,
+    tx: &crossbeam_channel::Sender<Option<VerifiedShare>>,
+    st: &mut Stats,
+) -> Result<()> {
+    crate::fp8test::verify(crate::kernels::get()?, &crate::cuda::Stream::new()?)?;
+    let running = || !interrupted() && !state.stop_mining.load(Ordering::SeqCst)
+        && (a.seconds <= 0.0 || st.start.elapsed().as_secs_f64() < a.seconds);
+    let mut last_stats = Instant::now();
+    while running() {
+        check()?;
+        let generation = state.job().context("missing gateway job")?;
+        let job = crate::fp8::Job::new(&generation.job)?;
+        let (free, total) = memory_info()?;
+        log.event("mining", json!({"job_id":generation.job.job_id,"gpu_memory_mib":(total-free)>>20,"variant":"f780","m":160,"n":256,"k":1024,
+            "rank":32,"chunks":1,"sampling":"16x32","verification_nbits":job.bits,"counted_macs_per_round":crate::fp8::MACS}));
+        while running() && state.submittable(&generation) {
+            check()?;
+            if priority.is_some_and(|p| p.is_busy()) {
+                let start = Instant::now();
+                st.pauses += 1;
+                while running() && priority.is_some_and(|p| p.is_busy()) {
+                    check()?;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                st.paused += start.elapsed().as_secs_f64();
+                continue;
+            }
+            job.round(|group, proof, elapsed| {
+                if !running() || !state.submittable(&generation) {
+                    return Ok(false);
+                }
+                let share = VerifiedShare::fp8(generation.clone(), group, job.bits, proof, elapsed);
+                put(tx, Some(share), state)?;
+                Ok(true)
+            })?;
+            st.rounds += 1;
+            st.macs += crate::fp8::MACS as f64;
+            if last_stats.elapsed() > Duration::from_secs(30) {
+                log.event("stats", stats_row(state, st, priority.is_some()));
+                last_stats = Instant::now();
+            }
+        }
+    }
+    Ok(())
+}
+
 fn mining_loop(
     a: &MineArgs,
     state: &Arc<State>,

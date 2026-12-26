@@ -2,7 +2,7 @@
 //! with the experimental FP8 kernel f780 (PIP-3, certificate v4) on this GPU and prints preliminary hashrates.
 //!
 //! 1. f780 is checked bit for bit against an embedded reference job (noised FP8 operands, jackpot key and the
-//!    expected 80 lottery tickets, produced with pearl `zk-pow`, branch fp8-scheme @ 1dd75a52).
+//!    expected 80 lottery tickets, produced with pearl `zk-pow`, master @ b8bd72c3).
 //! 2. Both kernels run alternately in blocks (A B B A ...), so clock, temperature and power drift hit both alike.
 //!    Kernel 780 uses the production profile (K = 65536) on the self-test job; f780 runs real noised FP8 codes
 //!    (tiled from the reference job) at M = 1600, N = 10496, K = 16384 with 16x32 lottery tiles.
@@ -27,7 +27,7 @@ const REF_K: usize = 1024;
 const REF_ACC0: [u32; 4] = [0x4889_b9e7, 0xc82b_a848, 0x480c_f757, 0x46f5_5328];
 const TILE_H: usize = 16;
 const TILE_W: usize = 32;
-const SPEC: &str = "pearl fp8-scheme @ 1dd75a52 (PR #311, 2026-11-18)";
+const SPEC: &str = "pearl master @ b8bd72c3 (2026-12-23)";
 const RULE: &str = "==========================================================================================";
 const THIN: &str = "------------------------------------------------------------------------------------------";
 
@@ -73,17 +73,25 @@ struct F780 {
 
 impl F780 {
     fn new(a: &[u8], b: &[u8], key: &[u8], m: usize, n: usize, k: usize, digests: bool) -> Result<Self> {
+        let mut bound = [0xffu8; 32];
+        bound[28..32].copy_from_slice(&0x07ff_ffffu32.to_le_bytes());
+        let job = Self::allocate(b, m, n, k, &bound, digests)?;
+        job.set_attempt(a, key)?;
+        Ok(job)
+    }
+
+    fn set_attempt(&self, a: &[u8], key: &[u8]) -> Result<()> {
+        self.pa.upload(&pack(a, self.m, self.k, false))?;
+        self.key.upload(key)
+    }
+
+    fn allocate(b: &[u8], m: usize, n: usize, k: usize, bound: &[u8; 32], digests: bool) -> Result<Self> {
         let pa = DevBuf::new(m * k)?;
-        pa.upload(&pack(a, m, k, false))?;
         let pb = DevBuf::new(n * k)?;
         pb.upload(&pack(b, n, k, true))?;
         let kb = DevBuf::new(32)?;
-        kb.upload(key)?;
-        // Bound with the top word 0x07ffffff: about 1/32 of the tickets hit (checks the compare path too).
-        let mut bound = [0xffu8; 32];
-        bound[28..32].copy_from_slice(&0x07ff_ffffu32.to_le_bytes());
         let bb = DevBuf::new(32)?;
-        bb.upload(&bound)?;
+        bb.upload(bound)?;
         let result = DevBuf::filled(4 * 4097, 0)?;
         let digests = if digests { Some(DevBuf::filled((m / TILE_H) * (n / TILE_W) * 32, 0)?) } else { None };
         Ok(F780 { pa, pb, key: kb, bound: bb, result, digests, m, n, k })
@@ -134,6 +142,33 @@ impl F780 {
     }
 }
 
+/// Keep the parent-dependent operand and device allocations across attempts.
+pub struct Search {
+    job: F780,
+    stream: Stream,
+}
+
+impl Search {
+    pub fn new(b: &[u8], bound: &[u8; 32]) -> Result<Self> {
+        ensure!(b.len() == REF_B.len(), "invalid f780 B dimensions");
+        let job = F780::allocate(b, REF_M, REF_N, REF_K, bound, false)?;
+        Ok(Self { job, stream: Stream::new()? })
+    }
+
+    pub fn hits(&self, a: &[u8], key: &[u8; 32]) -> Result<Vec<u32>> {
+        ensure!(a.len() == REF_A.len(), "invalid f780 A dimensions");
+        self.job.set_attempt(a, key)?;
+        self.job.run(kernels::get()?, &self.stream)?;
+        const TILES: usize = (REF_M / TILE_H) * (REF_N / TILE_W);
+        let mut bytes = [0; 4 * (1 + TILES)];
+        self.job.result.download(&mut bytes)?;
+        let mut words = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+        let count = words.next().unwrap() as usize;
+        ensure!(count <= TILES, "invalid f780 hit count");
+        Ok(words.take(count).collect())
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -144,7 +179,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Bit-exact check of f780 on this GPU against the embedded reference tickets.
-fn verify(f: &kernels::Kernels, s: &Stream) -> Result<usize> {
+pub fn verify(f: &kernels::Kernels, s: &Stream) -> Result<usize> {
     let job = F780::new(REF_A, REF_B, REF_KEY, REF_M, REF_N, REF_K, true)?;
     job.run(f, s)?;
     let tiles = (REF_M / TILE_H) * (REF_N / TILE_W);
@@ -471,19 +506,13 @@ pub fn run(device: i32, seconds: f64) -> Result<()> {
     println!("{THIN}");
     println!(" IMPACT: after the FP8 fork this GPU does {:.0} % of today's hashrate ({:+.1} % ± {:.1} %, {} rounds).",
         100.0 * rm, 100.0 * (rm - 1.0), 100.0 * se, ratios.len());
-    println!(" Why: FP8 operands are dense random data that must be streamed from VRAM for every attempt.");
-    println!(" Moving them costs power, so at the same power limit the GPU runs at a lower clock.");
-    println!(" A higher power limit narrows the gap (tested on RTX PRO 4500: -17 % at 150 W, -13 % at 200 W).");
-    println!(" Earnings depend on your share of the network hashrate. Every GPU has to switch to FP8, so");
-    println!(" network hashrate and difficulty will move too; a lower TH/s does not mean lower earnings 1:1.");
     println!("{THIN}");
     println!(" Notes:");
     println!("  * PRELIMINARY. PIP-3 is not final and has no mainnet fork height. Protocol, tile shapes,");
     println!("    limits and pool rules can still change; results may change with them.");
-    println!("  * The FP8 kernel is experimental: its arithmetic and lottery hash match the reference bit for");
-    println!("    bit, but no pool accepts FP8 shares yet and nothing was mined end to end.");
-    println!("  * Hashrate = multiply-adds per second (1 TH/s = 10^12 MAC/s) of the mining GEMM, measured");
-    println!("    by wall clock. Per-job/per-attempt operand preparation is not included (FP8: est. < 1 %).");
+    println!("  * This measures GPU matrix throughput in MAC/s (1 TH/s = 10^12 MAC/s).");
+    println!("    Gateway mining also prepares operands and verifies proofs on the CPU.");
+    println!("    Its end-to-end rate can be substantially lower.");
     println!("  * Results depend on power limit, cooling, memory clock, driver and other GPU load.");
     println!("    No guarantee of future hashrate or earnings.");
     println!("{RULE}");

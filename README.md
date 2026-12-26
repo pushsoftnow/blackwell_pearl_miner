@@ -78,10 +78,42 @@ Example (RTX PRO 4500 Blackwell, 150 W):
  GPU temperature                    75 °C                   74 °C
 ```
 
-The results are **preliminary**: PIP-3 is not final and has no mainnet fork height yet, and
-the FP8 kernel is experimental (verified against the reference, but not yet mined end to end;
-no pool accepts FP8 shares yet). Please share your results (GPU, power limit, output) in a
-GitHub issue.
+The results are **preliminary**. The benchmark measures GPU throughput with prepared
+operands. Live V4 mining also builds commitments, prepares fresh operands and verifies
+proofs on the CPU. Its throughput can be substantially lower.
+
+## Experimental FP8 mining through Pearl Gateway
+
+Pearl [b8bd72c3](https://github.com/pearl-research-labs/pearl/tree/b8bd72c3)
+enables certificate V4 at testnet height 67,415 and testnet2 height 150,283.
+Mainnet activation is still unscheduled. This build uses the updated
+[jackpot policy and verifier](https://github.com/pearl-research-labs/pearl/pull/578).
+The embedded operands, jackpot key and 80 lottery tickets were reproduced byte for
+byte with that revision.
+
+Use a V4-capable [Pearl Gateway](https://github.com/pearl-research-labs/pearl/tree/e228bcd4/miner/pearl-gateway)
+with its miner RPC configured for TCP. Configure the node or pool and payout credentials
+in the gateway. For an existing checkout, update the Pearl submodule before rebuilding.
+Replace 9000 with your gateway's miner RPC port.
+
+```bash
+git pull
+git submodule update --init --recursive
+cargo build --release --locked
+./target/release/bpm --pool gateway://127.0.0.1:9000 --device 0
+```
+
+The gateway handles upstream Stratum and block proving. The miner polls
+`getMiningInfo`, validates the ancestor chain and uses the immediate parent to
+commit B. Each attempt builds a fresh A and runs f780 on a dense 160 × 256 × 1024
+job with 16 × 32 lottery tiles. The official V4 verifier checks each candidate at
+the share target before `submitPlainProof`. The console and `--stop-after-shares`
+count gateway queue acknowledgements. Check the gateway for final pool or node acceptance.
+
+This is a small correctness profile. Local tests cover job refresh, GPU search,
+submission to a simulated gateway and independent replay of the serialized proof.
+Public testnet acceptance remains unverified. Use separate processes for V4 gateways
+and V2/V3 Stratum endpoints.
 
 ## Requirements
 
@@ -155,7 +187,7 @@ rounds split into chunks (see below) report the same hits as rounds in one launc
 
 | Option | Meaning |
 |---|---|
-| `--pool URL` | Pearl Stratum endpoint: `HOST:PORT`, `stratum+tcp://HOST:PORT` or `stratum+ssl://HOST:PORT` (TLS). Repeat for failover pools |
+| `--pool URL` | Experimental V4 `gateway://HOST:PORT` or Pearl Stratum endpoint: `HOST:PORT`, `stratum+tcp://HOST:PORT` or `stratum+ssl://HOST:PORT` (TLS). Repeat for failover pools |
 | `--wallet`, `--worker` | Credentials sent to the pool |
 | `--seconds N` | Stop after N seconds (default: unlimited) |
 | `--device N` | CUDA device ordinal (default 0) |

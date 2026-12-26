@@ -24,16 +24,18 @@ pub struct Endpoint {
     pub host: String,
     pub port: u16,
     pub tls: bool,
+    pub gateway: bool,
 }
 
 impl Endpoint {
     pub fn parse(s: &str) -> Result<Self> {
-        let (tls, rest) = match s.split_once("://") {
-            None => (false, s),
+        let (tls, gateway, rest) = match s.split_once("://") {
+            None => (false, false, s),
             Some((scheme, rest)) => match scheme.to_ascii_lowercase().as_str() {
-                "stratum+tcp" | "stratum" | "tcp" => (false, rest),
-                "stratum+ssl" | "stratum+tls" | "ssl" | "tls" => (true, rest),
-                other => bail!("unsupported pool scheme '{other}://' in '{s}' (use stratum+tcp:// or stratum+ssl://)"),
+                "gateway" => (false, true, rest),
+                "stratum+tcp" | "stratum" | "tcp" => (false, false, rest),
+                "stratum+ssl" | "stratum+tls" | "ssl" | "tls" => (true, false, rest),
+                other => bail!("unsupported pool scheme '{other}://' in '{s}' (use stratum+tcp://, stratum+ssl:// or gateway://)"),
             },
         };
         let rest = rest.trim_end_matches('/');
@@ -41,14 +43,14 @@ impl Endpoint {
         let host = host.trim_start_matches('[').trim_end_matches(']');
         ensure!(!host.is_empty(), "pool '{s}' has no host");
         let port = port.parse::<u16>().with_context(|| format!("pool '{s}': invalid port"))?;
-        Ok(Endpoint { host: host.to_string(), port, tls })
+        Ok(Endpoint { host: host.to_string(), port, tls, gateway })
     }
 }
 
 impl std::fmt::Display for Endpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        write!(f, "{}{host}:{}", if self.tls { "stratum+ssl://" } else { "" }, self.port)
+        write!(f, "{}{host}:{}", if self.gateway { "gateway://" } else if self.tls { "stratum+ssl://" } else { "" }, self.port)
     }
 }
 
@@ -139,7 +141,35 @@ pub struct SubmitStats {
     pub wire_reduction_percent: f64,
 }
 
+struct Gateway {
+    next_poll: Option<Instant>,
+    job: Value,
+}
+
+fn gateway_job(data: &Value) -> Result<PoolJob> {
+    use zk_pow::v4::api::primitives::{BlockHeader, IncompleteBlockHeader};
+    ensure!(data["cert_version"].as_u64() == Some(4), "gateway requires a V4 job");
+    let header = STANDARD.decode(data["incomplete_header_bytes"].as_str().context("missing gateway header")?)?;
+    let proposed = IncompleteBlockHeader::from_bytes(&header)?;
+    let raw_target = primitive_types::U256::from_dec_str(&data["target"].to_string())?;
+    ensure!(!raw_target.is_zero(), "zero gateway target");
+    let ancestors = data["ancestor_headers"].as_array().context("missing ancestor headers")?;
+    let mut previous = proposed.prev_block;
+    let mut parent = None;
+    for encoded in ancestors {
+        let bytes = STANDARD.decode(encoded.as_str().context("invalid ancestor header")?)?;
+        let ancestor = BlockHeader::from_bytes(&bytes)?;
+        ensure!(ancestor.block_hash() == previous, "disconnected gateway ancestor");
+        previous = ancestor.incomplete.prev_block;
+        parent.get_or_insert(ancestor);
+    }
+    ensure!(parent.is_some(), "missing V4 parent");
+    let job_id = blake3::hash(&header).to_hex().to_string();
+    Ok(PoolJob { job_id, header, raw_target, cert_version: 4, parent })
+}
+
 pub struct Pool {
+    gateway: Option<Gateway>,
     conn: Conn,
     buffer: Vec<u8>,
     pub latest: Option<PoolJob>,
@@ -176,6 +206,7 @@ impl Pool {
         };
         let mut pool = Pool {
             conn,
+            gateway: ep.gateway.then(|| Gateway { next_poll: Some(Instant::now()), job: Value::Null }),
             buffer: Vec::new(),
             latest: None,
             responses: BTreeMap::new(),
@@ -186,6 +217,17 @@ impl Pool {
             last_rx: Instant::now(),
             reconnect_requested: None,
         };
+        if ep.gateway {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                ensure!(!cancel.load(Ordering::Relaxed), "gateway connection cancelled");
+                pool.read(Duration::from_secs(1))?;
+                if pool.latest.is_some() {
+                    return Ok(pool);
+                }
+            }
+            bail!("gateway did not supply a V4 job");
+        }
         let req = pool.send(
             "mining.authorize",
             json!({"wallet":wallet,"worker":worker,"pass":"x","password":"x","agent":concat!("bpm/", env!("CARGO_PKG_VERSION")),"type":"v2"}),
@@ -248,7 +290,15 @@ impl Pool {
         let compression_ms = started.elapsed().as_secs_f64() * 1000.0;
         let id = self.next_id;
         self.next_id += 1;
-        let f = Self::frame(id, "mining.submit", &json!({"job_id":job_id,"plain_proof":wire}))?;
+        let f = if let Some(gateway) = &self.gateway {
+            ensure!(self.latest.as_ref().is_some_and(|job| job.job_id == job_id), "stale gateway submission");
+            let mut frame = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":"submitPlainProof",
+                "params":{"mining_job":gateway.job,"plain_proof":wire}}))?;
+            frame.push(b'\n');
+            frame
+        } else {
+            Self::frame(id, "mining.submit", &json!({"job_id":job_id,"plain_proof":wire}))?
+        };
         ensure!(f.len() <= MAX_LINE, "submit exceeds documented {MAX_LINE}-byte frame limit");
         self.write_frame(&f)?;
         let stats = SubmitStats {
@@ -263,6 +313,12 @@ impl Pool {
 
     /// Read for up to `timeout`, then process every complete line.
     pub fn read(&mut self, timeout: Duration) -> Result<()> {
+        if let Some(gateway) = &mut self.gateway {
+            if gateway.next_poll.is_some_and(|when| Instant::now() >= when) {
+                gateway.next_poll = None;
+                self.write_frame(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"getMiningInfo\",\"params\":{}}\n")?;
+            }
+        }
         self.conn.tcp().set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
         let mut chunk = [0u8; 65536];
         match self.conn.read(&mut chunk) {
@@ -293,6 +349,24 @@ impl Pool {
     }
 
     fn handle(&mut self, msg: Value) -> Result<()> {
+        if let Some(gateway) = &mut self.gateway {
+            ensure!(msg["jsonrpc"] == "2.0" && msg["id"].is_u64(), "invalid gateway response");
+            let id = msg["id"].as_u64().unwrap();
+            if id == 0 {
+                ensure!(msg["error"].is_null(), "gateway job error: {}", msg["error"]);
+                let job = gateway_job(&msg["result"])?;
+                gateway.job = msg["result"].clone();
+                gateway.next_poll = Some(Instant::now() + Duration::from_millis(100));
+                if self.latest.as_ref() != Some(&job) {
+                    self.announced.push(job.clone());
+                    self.latest = Some(job);
+                }
+            } else {
+                ensure!(self.responses.len() < MAX_RESPONSES, "too many gateway responses");
+                self.responses.insert(id, msg);
+            }
+            return Ok(());
+        }
         match msg["method"].as_str() {
             Some("mining.notify") => {
                 let job = PoolJob::parse(&msg["params"])?;
@@ -334,7 +408,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gateway_requires_linked_headers_and_preserves_target() {
+        use zk_pow::v4::api::primitives::{BlockHeader, IncompleteBlockHeader};
+        let parent = BlockHeader::default();
+        let header = IncompleteBlockHeader { prev_block: parent.block_hash(), ..Default::default() };
+        let target = (primitive_types::U256::one() << 232) + 1;
+        let mut data = json!({"cert_version":4,"target":serde_json::from_str::<Value>(&target.to_string()).unwrap(),
+            "incomplete_header_bytes":STANDARD.encode(header.to_bytes()),"ancestor_headers":[]});
+        assert!(gateway_job(&data).is_err());
+        data["ancestor_headers"] = json!([STANDARD.encode(parent.to_bytes())]);
+        let job = gateway_job(&data).unwrap();
+        assert_eq!(job.raw_target, target);
+        assert_eq!(job.parent, Some(parent));
+        data["ancestor_headers"] = json!([STANDARD.encode([1;108])]);
+        assert!(gateway_job(&data).is_err());
+        data["ancestor_headers"] = json!([STANDARD.encode([0;107])]);
+        assert!(gateway_job(&data).is_err());
+    }
+
+    #[test]
     fn endpoint_forms() {
+        let g = Endpoint::parse("gateway://127.0.0.1:9000").unwrap();
+        assert!(g.gateway && !g.tls);
+        assert_eq!(g.to_string(), "gateway://127.0.0.1:9000");
         let e = Endpoint::parse("prl-eu.kryptex.network:7048").unwrap();
         assert_eq!((e.host.as_str(), e.port, e.tls), ("prl-eu.kryptex.network", 7048, false));
         let e = Endpoint::parse("stratum+ssl://prl-eu.kryptex.network:8048").unwrap();

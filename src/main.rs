@@ -2,6 +2,7 @@
 mod console;
 mod cuda;
 mod engine;
+mod fp8;
 mod fp8test;
 mod kernels;
 mod miner;
@@ -23,12 +24,13 @@ use anyhow::{bail, ensure, Result};
 use clap::Parser;
 use protocol::{Kernel, MiningJob, PoolJob, Profile};
 use std::path::PathBuf;
-use zk_pow::api::proof::IncompleteBlockHeader;
+use zk_pow::v2::api::proof::IncompleteBlockHeader;
 
 #[derive(Parser)]
 #[command(name = "bpm", version, about = "PearlHash pool miner for NVIDIA Blackwell GPUs (compute capability 12.0)")]
 struct Cli {
     /// Pearl Stratum endpoint: HOST:PORT, stratum+tcp://HOST:PORT or stratum+ssl://HOST:PORT (TLS).
+    /// Use gateway://127.0.0.1:PORT for experimental V4 mining via Pearl Gateway.
     /// Repeat (or separate with commas) for failover pools; the first is the primary
     #[arg(long, value_delimiter = ',')]
     pool: Vec<String>,
@@ -136,7 +138,7 @@ fn test_job(profile: Profile) -> Result<MiningJob> {
     let nbits = 0x1c00ffff;
     let header = IncompleteBlockHeader { version: 0, prev_block: [0; 32], merkle_root: std::array::from_fn(|i| i as u8), timestamp: 1792738800, nbits };
     let raw = primitive_types::U256::from(nbits & 0x7fffff) << (8 * ((nbits >> 24) - 3));
-    MiningJob::new(PoolJob { job_id: "self-test".into(), header: header.to_bytes().to_vec(), raw_target: raw, cert_version: 3 }, profile)
+    MiningJob::new(PoolJob { job_id: "self-test".into(), header: header.to_bytes().to_vec(), raw_target: raw, parent: None, cert_version: 3 }, profile)
 }
 
 fn self_test(device: i32) -> Result<()> {
@@ -301,8 +303,13 @@ fn run_cli(cli: Cli) -> Result<()> {
     }
     ensure!(!cli.pool.is_empty(), "--pool HOST:PORT is required (or use --self-test)");
     let pools = cli.pool.iter().map(|p| pool::Endpoint::parse(p.trim())).collect::<Result<Vec<_>>>()?;
+    ensure!(pools.iter().all(|p| p.gateway == pools[0].gateway), "use separate workers for gateway and Stratum pools");
     ensure!(cli.pool_timeout >= 30, "--pool-timeout must be at least 30 seconds");
-    let Some(wallet) = cli.wallet else { bail!("--wallet is required") };
+    let wallet = match cli.wallet {
+        Some(w) => w,
+        None if pools[0].gateway => String::new(),
+        None => bail!("--wallet is required"),
+    };
     ensure!((1.0..=1000.0).contains(&cli.priority_slowdown), "--priority-slowdown must be 1..1000 percent");
     ensure!(cli.hit_capacity >= 1 && (1..=1024).contains(&cli.queue_size) && (1..=16).contains(&cli.max_inflight), "invalid --hit-capacity, --queue-size or --max-inflight");
     let log_path = cli.log.unwrap_or_else(|| PathBuf::from(format!("logs/bpm-{}.jsonl", stamp())));
