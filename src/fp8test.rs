@@ -17,10 +17,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const REF_A: &[u8] = include_bytes!("../testdata/fp8/a.bin");
-const REF_B: &[u8] = include_bytes!("../testdata/fp8/b.bin");
-const REF_KEY: &[u8] = include_bytes!("../testdata/fp8/jkey.bin");
-const REF_TICKETS: &[u8] = include_bytes!("../testdata/fp8/tickets.bin");
+const REF_A: &[u8; REF_M * REF_K] = include_bytes!("../testdata/fp8/a.bin");
+const REF_B: &[u8; REF_N * REF_K] = include_bytes!("../testdata/fp8/b.e4m3.bin");
+const REF_KEY: &[u8; 32] = include_bytes!("../testdata/fp8/jkey.bin");
+const REF_TICKETS: &[u8; (REF_M / TILE_H) * (REF_N / TILE_W) * 32] = include_bytes!("../testdata/fp8/tickets.bin");
 const REF_M: usize = 160;
 const REF_N: usize = 256;
 const REF_K: usize = 1024;
