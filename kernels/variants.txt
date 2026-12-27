@@ -4,11 +4,14 @@
 # Format: NAME PTXAS-OPTIONS [KNOB=VALUE ...]
 #   NAME           unique, letters/digits/-/_/. (shown in the log and stored in the tuning cache)
 #   PTXAS-OPTIONS  comma-separated options for ptxas, e.g. -O1 or -O3,-maxrregcount=255
-#   KNOB=VALUE     K780_<KNOB> placement knob of kernels/kernel780.cu (P0..P7, PL, MID)
+#   KNOB=VALUE     K780_<KNOB> placement knob of kernels/kernel780.cu (P0..P7, F4, F6, PL, MID)
 # The first line is the default (used unless --tune found a faster one). Results of tools/tune-wizard.py are added
 # below with their origin.
 
-# Measured best on RTX PRO 4500 Blackwell, CUDA 13.4/13.5, 150 W (2026-11-13).
+# RTX PRO 4500 Blackwell, CUDA 13.4, 150 W. Move the second B store and
+# the next A load only in the step that folds the previous group.
+fold28    -O1  F4=28 F6=30
+# Previous default. Without F4/F6, the fold step uses P4/P6.
 u6        -O1
 # ptxas optimisation levels of the same placement (-O3 is nvcc's default).
 u6-O2     -O2

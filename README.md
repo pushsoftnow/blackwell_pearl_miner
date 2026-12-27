@@ -273,8 +273,11 @@ after the running chunk) and waits for outstanding pool acknowledgements. A seco
 Kernel 780 is compiled in several variants, listed in [`kernels/variants.txt`](kernels/variants.txt):
 different placements of the operand loads and stores in the inner loop and different ptxas
 optimisation levels. Which one is fastest depends on the GPU, the CUDA toolkit that built the
-miner and the power limit. By default the miner uses the first variant (`u6`, measured best on
-an RTX PRO 4500 Blackwell). Started with `--tune`, it checks every variant against the default
+miner and the power limit. The default, `fold28`, changes the timing of two shared-memory
+operations in the step that folds the previous group of 128 columns. It measured about 0.2 %
+faster than `u6` on an RTX PRO 4500 Blackwell at 150 W with CUDA 13.4 and K=65536.
+`--kernel-variant u6` selects the previous instruction placement.
+With `--tune`, the miner checks every variant against the default
 (identical hits on a fixed job), times them on your GPU for about 40 seconds, interleaved in
 random order, and mines with the fastest. Another variant replaces the default only if it is
 faster by more than twice its measuring error and by at least 0.05 %.

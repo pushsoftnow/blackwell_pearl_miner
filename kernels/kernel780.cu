@@ -14,7 +14,7 @@
 #include "gemm/pow_utils.hpp"
 
 // Placement knobs (MMA index 0..34 of a step at which an operation is issued) for the kernel
-// tuning (README, "Kernel tuning"). The defaults are the measured best on an RTX PRO 4500.
+// tuning (README, "Kernel tuning"). These values describe u6. See variants.txt for the miner default.
 // K780_MID 1: the steady-state loop carries no code for the final fold.
 #ifndef K780_P0
 #define K780_P0 5
@@ -40,6 +40,14 @@
 #ifndef K780_P7
 #define K780_P7 31
 #endif
+// The step folding the previous K128 group has extra XOR dependencies.
+// Zero keeps the regular placement in that step as well.
+#ifndef K780_F4
+#define K780_F4 0
+#endif
+#ifndef K780_F6
+#define K780_F6 0
+#endif
 #ifndef K780_PL
 #define K780_PL 20
 #endif
@@ -56,6 +64,7 @@
 
 namespace K780_NS {
 constexpr int P0 = K780_P0, P1 = K780_P1, P2 = K780_P2, P3 = K780_P3, P4 = K780_P4, P5 = K780_P5, P6 = K780_P6, P7 = K780_P7, PL = K780_PL;
+constexpr int F4 = K780_F4 ? K780_F4 : P4, F6 = K780_F6 ? K780_F6 : P6;
 constexpr bool MIDX = K780_MID;
 constexpr int BM = 160, BN = 256, WM = 80, WN = 64, MI = WM / 16, NJ = WN / 8, NT = 256;
 constexpr int FA = BM / 16, FB = BN / 16, FR = FA + FB, RQ = (FR + 7) / 8;
@@ -65,7 +74,10 @@ constexpr int SHARED = OFF_BAR + 16;
 static_assert(SHARED <= 101376 - 1024);
 static_assert(P0 < P1 && P2 >= 2 * MI && P4 >= 4 * MI && RQ == 4);
 // Order of the reads and writes of the two ldmatrix slots, and the MMA index range.
-static_assert(P1 <= P4 && P4 <= P6 && P2 <= P3 && P3 <= P5 && P5 <= P7 && P0 >= 0 && P7 < (NJ - 1) * MI && PL >= 0 && PL < (NJ - 1) * MI);
+static_assert(P0 >= 0 && P1 <= P4 && P4 <= P6 && P6 < (NJ - 1) * MI);
+static_assert(F4 >= 4 * MI && P1 <= F4 && F4 <= F6 && F6 < (NJ - 1) * MI);
+static_assert(P2 <= P3 && P3 <= P5 && P5 <= P7 && P7 < (NJ - 1) * MI);
+static_assert(PL >= 0 && PL < (NJ - 1) * MI);
 
 // Pair offsets per K column: x = A (plus*16 | minus*16<<16), y = B.
 using Pair = uint2;
@@ -245,12 +257,12 @@ __device__ __forceinline__ void body(const Params &p) {
           if (pp == P1) ldsm2(prC, 2, 0);
           if (pp == P2) { sts2(nxt, 1, 1, s + 1, corr); bf[0][0] = ov[0]; bf[0][1] = ov[2]; bf[1][0] = ov[1]; bf[1][1] = ov[3]; }
           if (pp == P3) ldsm2(prC, 3, 1);
-          if (pp == P4) { sts2(nxt, 2, 0, s + 1, corr); bf[2][0] = ov[0]; bf[2][1] = ov[2]; bf[3][0] = ov[1]; bf[3][1] = ov[3]; }
+          if (pp == (FZ ? F4 : P4)) { sts2(nxt, 2, 0, s + 1, corr); bf[2][0] = ov[0]; bf[2][1] = ov[2]; bf[3][0] = ov[1]; bf[3][1] = ov[3]; }
           if (pp == P5) { sts2(nxt, 3, 1, s + 1, corr); af[O][MI - 1][0] = ov[0]; af[O][MI - 1][1] = ov[1]; af[O][MI - 1][2] = ov[2]; af[O][MI - 1][3] = ov[3]; }
         }
         if (pp == PL) prL = ldp((s + 4) & (S - 1));
         if (doIssue) {
-          if (pp == P6) ldsm2(prN, 0, 0);
+          if (pp == (FZ ? F6 : P6)) ldsm2(prN, 0, 0);
           if (pp == P7) ldsm2(prN, 1, 1);
         }
       }
@@ -339,12 +351,6 @@ __device__ __forceinline__ void body(const Params &p) {
   }
 }
 
-__global__ void build_pairs(const uint32_t *ia, const uint32_t *ib, Pair *out, int k) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= k) return;
-  out[i] = make_uint2(ia[i], ib[i]);
-}
-
 // Bank-conflict-aware column order. Within each 128-column K block the order of the columns is free
 // (the hash folds prefix sums every 128 K), so the result is bit-identical. ldmatrix serves 8 lanes
 // (= 8 K columns) per phase; each lane reads the 16-byte row of one basis component, whose bank
@@ -352,78 +358,64 @@ __global__ void build_pairs(const uint32_t *ia, const uint32_t *ib, Pair *out, i
 // B plus, B minus, issued 10, 10, 16 and 16 times per CTA step. One warp per K block assigns the
 // 128 columns greedily to 16 groups of 8 so that the weighted number of extra wavefronts
 // (largest colour multiplicity - 1 per stream) grows least. Removes ~45 % of the bank conflicts.
-__device__ __forceinline__ unsigned maxnib(unsigned h) {
-  unsigned m = __vmaxu4(h & 0x0f0f0f0fu, (h >> 4) & 0x0f0f0f0fu);
-  m = __vmaxu4(m, m >> 16);
-  m = __vmaxu4(m, m >> 8);
-  return m & 0xffu;
-}
-__global__ __launch_bounds__(128) void reorder_pairs(Pair *pairs, int k) {
-  constexpr int W[4] = {10, 10, 16, 16};
-  __shared__ Pair sp[4][128];
-  __shared__ uint32_t scol[4][128];
-  __shared__ uint8_t sgrp[4][128];
-  __shared__ uint32_t sh[4][16][4];
-  __shared__ int ssize[4][16];
-  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, blk = blockIdx.x * 4 + w;
-  if (blk * 128 >= k) return;
-  Pair *g = pairs + size_t(blk) * 128, *pr = sp[w];
-  uint32_t *col = scol[w], (*hist)[4] = sh[w];
-  uint8_t *grp = sgrp[w];
-  int *size = ssize[w];
-  for (int c = lane; c < 128; c += 32) {
-    const Pair v = g[c];
-    pr[c] = v;
-    col[c] = ((v.x >> 4) & 7) | (((v.x >> 20) & 7) << 8) | (((v.y >> 4) & 7) << 16) | (((v.y >> 20) & 7) << 24);
-  }
-  if (lane < 16) {
-    size[lane] = 0;
-    hist[lane][0] = hist[lane][1] = hist[lane][2] = hist[lane][3] = 0;
-  }
-  __syncwarp();
-  for (int c = 0; c < 128; ++c) {
-    const uint32_t cc = col[c];
-    unsigned key = 0xffffffffu;
-    if (lane < 16 && size[lane] < 8) {
-      int delta = 0;
+__global__ __launch_bounds__(128) void reorder_pairs(const uint32_t *ia, const uint32_t *ib, Pair *pairs, int k) {
+  const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, base = (blockIdx.x * 4 + w) * 128;
+  if (base >= k) return;
+  __shared__ Pair sorted[4][128];
+  uint32_t hist[4] = {}, peak[4] = {1, 1, 1, 1};
+  unsigned size = 0;
+  // Each of the first 16 lanes owns one group. The reduction broadcasts
+  // both the winning group and its next free slot.
+#pragma unroll 1
+  for (int i = 0; i < 128; i += 32) {
+    const Pair v = make_uint2(ia[base + i + lane], ib[base + i + lane]);
+    // Packed offsets are 16 * component. Each byte holds the shift of a
+    // 4-bit histogram counter (4 * bank group), in A+, B+, A-, B- order.
+    const uint32_t shifts = ((v.x >> 2) & 0x001c001cu) | ((v.y << 6) & 0x1c001c00u);
+    unsigned dest = 0;
+#pragma unroll 4
+    for (int c = 0; c < 32; ++c) {
+      const unsigned sh = __shfl_sync(0xffffffffu, shifts, c);
+      unsigned delta = 0, inc[4], hit[4];
 #pragma unroll
       for (int s = 0; s < 4; ++s) {
-        const unsigned h = hist[lane][s], cnt = (h >> (4 * ((cc >> (8 * s)) & 7))) & 15, mx = maxnib(h);
-        if (cnt + 1 > (mx > 1 ? mx : 1)) delta += W[s];
+        const unsigned shift = (sh >> (8 * s)) & 28;
+        inc[s] = 1u << shift;
+        // A new wavefront is needed only if the counter was at the
+        // current peak. The first wavefront is free in the conflict score.
+        hit[s] = ((hist[s] >> shift) & 15) == peak[s];
+        delta += hit[s] * (s & 1 ? 16 : 10);
       }
-      key = (unsigned(delta) << 8) | (unsigned(size[lane]) << 4) | unsigned(lane);
-    }
-    key = __reduce_min_sync(0xffffffffu, key);
-    if (lane == int(key & 15)) {
+      unsigned key = lane < 16 && size < 8 ? (delta << 8) | (size << 4) | lane : 0xffffffffu;
+      key = __reduce_min_sync(0xffffffffu, key);
+      if (lane == c) dest = (key & 15) * 8 + ((key >> 4) & 7);
+      if (lane == (key & 15)) {
 #pragma unroll
-      for (int s = 0; s < 4; ++s) hist[lane][s] += 1u << (4 * ((cc >> (8 * s)) & 7));
-      size[lane]++;
-      grp[c] = uint8_t(lane);
+        for (int s = 0; s < 4; ++s) {
+          hist[s] += inc[s];
+          peak[s] += hit[s];
+        }
+        ++size;
+      }
     }
-    __syncwarp();
+    sorted[w][dest] = v;
   }
-  // Group q takes positions 8q..8q+7 of the block (step q/4, lanes 8*(q%4)..+7).
-  for (int c = lane; c < 128; c += 32) {
-    const int q = grp[c];
-    int pos = 0;
-    for (int e = 0; e < c; ++e) pos += grp[e] == q;
-    g[q * 8 + pos] = pr[c];
-  }
+  // Read back in destination order for coalesced global stores.
+  __syncwarp();
+#pragma unroll
+  for (int c = lane; c < 128; c += 32) pairs[base + c] = sorted[w][c];
 }
 } // namespace K780_NS
 
 #define K780_CAT2(a, b) a##b
 #define K780_CAT(a, b) K780_CAT2(a, b)
 namespace K780_NS {
-// Pair offsets of this round (build + bank-conflict-aware reorder) into g_pairs.
+// Combine and reorder the pair offsets in one launch per round.
 static int prepare_pairs(const void *ia, const void *ib, int k, cudaStream_t s) {
   Pair *pairs;
   auto e = cudaGetSymbolAddress((void **)&pairs, g_pairs);
   if (e) return e;
-  build_pairs<<<(k + 255) / 256, 256, 0, s>>>((const uint32_t *)ia, (const uint32_t *)ib, pairs, k);
-  e = cudaGetLastError();
-  if (e) return e;
-  reorder_pairs<<<(k / 128 + 3) / 4, 128, 0, s>>>(pairs, k);
+  reorder_pairs<<<(k / 128 + 3) / 4, 128, 0, s>>>((const uint32_t *)ia, (const uint32_t *)ib, pairs, k);
   return cudaGetLastError();
 }
 // Mining kernel over tiles [tile0, tile1) on the pairs of the last prepare_pairs.

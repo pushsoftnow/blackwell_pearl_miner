@@ -387,7 +387,7 @@ pub fn run(device: i32, seconds: f64) -> Result<()> {
     let batch = ((400.0 / one_ms).ceil() as usize).max(1);
     println!(" [2/3] Setup             OK - both kernels loaded, FP8 operands: real noised codes");
     trace("f780-setup-end");
-    // Kernel 780 in the production profile (default variant u6).
+    // Kernel 780 in the production profile, using the first variant in variants.txt.
     let profile = Profile::new(Kernel::K780, 65536)?;
     let job = crate::test_job(profile)?;
     trace("k780-setup-start");
